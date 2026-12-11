@@ -1,6 +1,6 @@
 
 import { spawn } from 'node:child_process';
-import { readFile, realpath } from 'node:fs/promises';
+import { readFile, realpath, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
@@ -103,6 +103,35 @@ export async function captureRun({ name, plan, timeoutMs = 900 }) {
         bytes,
         capture: { runtime: { platform: process.platform, arch: process.arch, probe: probeHash }, image, rows },
     };
+}
+
+export async function captureBytes({ bytes, plan, timeoutMs = 900 }) {
+    const normalized = normalize(plan);
+    need(Buffer.isBuffer(bytes) && bytes.length > 0, 'input', '缺少待测构件原件。');
+    need(process.platform === 'linux' && process.arch === 'x64', 'probe-start', '探针必须运行在 Linux x86-64。');
+    const probe = await realpath(join(buildDirectory(), 'probe'));
+    const probeHash = sha(await readFile(probe));
+    const staging = await mkdtemp(join(buildDirectory(), '.stage-'));
+    try {
+        const staged = join(staging, 'component.so');
+        await writeFile(staged, bytes, { mode: 0o500, flag: 'wx' });
+        const path = await realpath(staged);
+        const image = sha(await imageBytes(path));
+        need(image === sha(bytes), 'probe-changing', '暂存构件与档案原件不符。');
+        const expected = requests(normalized);
+        const observation = await launch(probe, path, wireSpec(expected), timeoutMs);
+        need(image === sha(await imageBytes(path)) && probeHash === sha(await readFile(probe)), 'probe-changing',
+            '运行期间构件或工位程序发生变化。');
+        const rows = parseProbe(observation.output, expected, path);
+        need(observation.code === 0 && !observation.signal && observation.diagnostic.length === 0,
+            'probe', '探针未正常退出。', { code: observation.code, signal: observation.signal });
+        return {
+            bytes,
+            capture: { runtime: { platform: process.platform, arch: process.arch, probe: probeHash }, image, rows },
+        };
+    } finally {
+        await rm(staging, { recursive: true, force: true });
+    }
 }
 
 
